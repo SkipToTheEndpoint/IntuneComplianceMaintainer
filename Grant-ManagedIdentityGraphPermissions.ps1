@@ -51,7 +51,7 @@ Write-Host "  Found: $($graphSp.DisplayName)" -ForegroundColor Green
 $requiredPermissions = @(
   "DeviceManagementConfiguration.ReadWrite.All",
   "DeviceManagementApps.ReadWrite.All",
-  "WindowsUpdates.ReadWrite.All"
+  "WindowsUpdates.Read.All"
 )
 
 Write-Host "`nGranting Graph API permissions..." -ForegroundColor Cyan

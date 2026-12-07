@@ -24,7 +24,7 @@ IntuneComplianceMaintainer is a PowerShell automation script that keeps your Int
 - Microsoft Graph API permissions:
   - `DeviceManagementConfiguration.ReadWrite.All` (for Compliance policies)
   - `DeviceManagementApps.ReadWrite.All` (for App Protection policies)
-  - `WindowsUpdates.ReadWrite.All` (for Windows Update Catalog queries)
+  - `WindowsUpdates.Read.All` (for Windows Update Catalog queries)
 - For Managed Identity authentication: `Az.Accounts` module (pre-installed in Azure Automation)
 - For Key Vault integration: `Az.KeyVault` module and appropriate Key Vault access
 - For certificate authentication: Certificate installed in CurrentUser\My store
@@ -105,7 +105,7 @@ $WindowsUpdateClassification = "nonSecurity"
 # Number of recent cumulative updates to include
 $WindowsNumberOfUpdates = 1
 
-# Allow devices on newer builds (e.g Preview Updates)
+# Allow devices on newer builds (e.g Preview Updates); sets the range's highest version to 10.0.<build>.65535
 $WindowsAllowNewerBuilds = $true
 
 # Compliance mode: Ranges or MinimumVersion
@@ -177,7 +177,7 @@ Deploy to Azure Automation for scheduled runs:
 
 ### For iOS, iPadOS, and macOS
 
-1. Queries endoflife.date API for the latest OS version
+1. Queries endoflife.date API for the latest OS version. A new major release reported as a whole number before its first point release (e.g. `27`) is normalised to `27.0`
 2. Calculates effective date based on release date + cadence days
 3. If effective date has passed:
    - Updates compliance policies with `osMinimumVersion`
@@ -202,6 +202,7 @@ Deploy to Azure Automation for scheduled runs:
   - **Ranges mode** (recommended for multiple builds): Updates `validOperatingSystemBuildRanges`. When using Ranges, app-protection targets the lowest build in the range by default; set `$WindowsAppProtectionTarget = "Highest"` to target the highest build instead.
   - **MinimumVersion mode**: Updates `osMinimumVersion` with highest build version
 4. You can force updates to apply even if the cadence/effective date hasn't elapsed by setting `$ForceApply = $true` (applies to both compliance and app-protection). Use cautiously in production.
+5. Intune accepts a maximum of `65535` for the final number of a full Windows version (for example the `10075` in `10.0.26300.10075`) in both compliance and app-protection policies. Before a Windows policy is updated (including dry runs), every full version is checked against this limit. If a version exceeds it, the policy is not changed and the result is reported as `Error`.
 
 ## Output
 
@@ -212,7 +213,7 @@ The script provides detailed logging and a summary table:
 [RESULT][iOS/Compliance] Compliance-iOS-Production: action=WouldUpdate; current=17.6.1; target=18.2.1; effective=2025-12-18
 [RESULT][Android/Compliance] Compliance-Android-Corp: action=WouldUpdate; current=14; target=14; patch=2026-07-01; release=7/1/2026; effective=7/15/2026
 [RESULT][Android/AppProtection] MAM-Android-Corp: action=WouldUpdate; current=14; target=14; patch=2026-07-01; release=7/1/2026; effective=7/15/2026
-[RESULT][Windows/Compliance] Compliance-Windows-Corp: action=WouldUpdate; current=10.0.26100.2314-10.0.26100.2454; target=10.0.26100.2605-10.0.26100.9999; setting=Range
+[RESULT][Windows/Compliance] Compliance-Windows-Corp: action=WouldUpdate; current=10.0.26100.2314-10.0.26100.2454; target=10.0.26100.2605-10.0.26100.65535; setting=Range
 
 Platform  Type          Setting        Name                        Current        Target         Action        EffectiveDate
 --------  ----          -------        ----                        -------        ------         ------        -------------
@@ -242,7 +243,7 @@ Windows   Compliance    Range          Compliance-Windows-Corp     10.0.26100...
 5. **Monitor Logs**: Enable `$VerboseLogging = $true` for troubleshooting
 6. **Schedule Appropriately**: Run daily or weekly depending on your compliance requirements
 7. **Test Authentication**: Verify Graph API permissions before production deployment
-8. **Azure Automation**: If using Managed Identity, enable it on the Automation Account (system-assigned or set `$UserAssignedClientId`) and grant Graph app roles (`DeviceManagementConfiguration.ReadWrite.All`, `DeviceManagementApps.ReadWrite.All`, `WindowsUpdates.ReadWrite.All`).
+8. **Azure Automation**: If using Managed Identity, enable it on the Automation Account (system-assigned or set `$UserAssignedClientId`) and grant Graph app roles (`DeviceManagementConfiguration.ReadWrite.All`, `DeviceManagementApps.ReadWrite.All`, `WindowsUpdates.Read.All`).
 
 ## Platform-Specific Notes
 ### Windows
@@ -277,6 +278,7 @@ Windows   Compliance    Range          Compliance-Windows-Corp     10.0.26100...
 - Check retry count and delay settings
 - Verify policy IDs are correct and accessible
 - Ensure token has sufficient permissions for both read and write operations
+- `Windows Update catalog request was denied (HTTP 403)`: the Windows Update catalog returns `403` with an empty `UnknownError` when `WindowsUpdates.Read.All` is missing. Add it as an application permission and grant admin consent
 
 ### No Data Returned
 - Verify internet connectivity to endoflife.date API
@@ -293,7 +295,8 @@ Windows   Compliance    Range          Compliance-Windows-Corp     10.0.26100...
 
 ## Version History
 
-- **v1.2** (2026-07-01): Android multi-version support (targets oldest maintained release for `osMinimumVersion`); optional `$AndroidMinimumVersion` override with live EOL validation; monthly Android security patch level enforcement (`minAndroidSecurityPatchLevel` / `minimumRequiredPatchVersion`); downgrade protection now evaluates OS version and patch level independently; `Get-AzAccessToken` SecureString compatibility for Az module 12.0+; Windows App Protection cadence-check restructure to prevent false Error results
+- **v2.1** (2026-12-07): Support `65535` as the maximum Windows revision number; normalises new major OS releases reported as whole numbers before their first point release (e.g. `27` becomes `27.0`)
+- **v2.0** (2026-07-01): Android multi-version support (targets oldest maintained release for `osMinimumVersion`); optional `$AndroidMinimumVersion` override with live EOL validation; monthly Android security patch level enforcement (`minAndroidSecurityPatchLevel` / `minimumRequiredPatchVersion`); downgrade protection now evaluates OS version and patch level independently; `Get-AzAccessToken` SecureString compatibility for Az module 12.0+; Windows App Protection cadence-check restructure to prevent false Error results
 - **v1.1** (2025-12-19): Added Azure Automation managed identity support, force-apply option, Windows app protection target selection, release date tracking
 - **v1.0** (2025-12-15): Initial release
 
