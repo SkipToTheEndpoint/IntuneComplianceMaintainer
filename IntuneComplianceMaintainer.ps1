@@ -17,8 +17,8 @@
 .NOTES
     Author: James Robinson | SkipToTheEndpoint | https://skiptotheendpoint.co.uk
     Link: https://stte.me/automatecompliance
-    Version: v2.0
-    Release Date: 2026-07-01
+    Version: v2.1
+    Release Date: 2026-12-07
 #>
 
 # --------------------------- Authentication ---------------------------
@@ -57,10 +57,10 @@ $AppProtectionPolicies = @{
 }
 
 # Windows-specific settings
-$WindowsBuildNumbers          = @("26100","26200")    # top-level Windows build numbers e.g. 26200 for 25H2
+$WindowsBuildNumbers          = @("26200","26300")    # top-level Windows build numbers e.g. 26200 for 25H2
 $WindowsUpdateClassification  = "nonSecurity"         # security | nonSecurity
 $WindowsNumberOfUpdates       = 1                     # how many recent CUs to treat as compliant
-$WindowsAllowNewerBuilds      = $false                # if true, highestVersion ends with .9999
+$WindowsAllowNewerBuilds      = $false                # if true, highestVersion ends with .65535
 $WindowsComplianceMode        = "Ranges"              # Ranges | MinimumVersion; use Ranges if multiple WindowsBuildNumbers defined
 $WindowsAppProtectionTarget   = "Lowest"              # Lowest | Highest; which build to target for Windows App Protection
 
@@ -86,6 +86,9 @@ $EolProducts = @{
   Android = "Android"
   Windows = "Windows"
 }
+
+# Maximum value Intune accepts for the final number of a full Windows version e.g. 10.0.26300.10075 (compliance and app protection)
+$WindowsMaxRevision = 65535
 
 # Retry policy
 $RetryCount            = 3
@@ -119,7 +122,7 @@ function Get-GraphToken {
         $token = [System.Net.NetworkCredential]::new('', $tokenObj.Token).Password
       } catch {
         $errMsg = $_.Exception.Message
-        throw "Managed Identity authentication failed: $errMsg. Ensure managed identity is enabled on the Automation Account and has Graph API permissions (DeviceManagementConfiguration.ReadWrite.All, DeviceManagementApps.ReadWrite.All, WindowsUpdates.ReadWrite.All)."
+        throw "Managed Identity authentication failed: $errMsg. Ensure managed identity is enabled on the Automation Account and has Graph API permissions (DeviceManagementConfiguration.ReadWrite.All, DeviceManagementApps.ReadWrite.All, WindowsUpdates.Read.All)."
       }
     }
     "AppRegCert" {
@@ -165,6 +168,30 @@ function Invoke-WithRetry {
       Start-Sleep -Seconds $DelaySeconds
     }
   }
+}
+
+function Test-WindowsVersion {
+  param([string]$Version)
+  if ($Version -notmatch '^\d+\.\d+\.\d+\.(\d+)$') { return $false }
+  # Trim leading zeros and check length first so oversized values can't overflow [int]
+  $digits = $matches[1].TrimStart('0')
+  if ($digits.Length -gt 5) { return $false }
+  if ($digits -and [int]$digits -gt $WindowsMaxRevision) { return $false }
+  return $true
+}
+
+function Get-WindowsVersionValidationError {
+  param([string[]]$Versions)
+  $invalid = @(foreach ($v in $Versions) { if (-not (Test-WindowsVersion -Version $v)) { $v } })
+  if ($invalid.Count -eq 0) { return $null }
+  return "Invalid Windows version(s): $($invalid -join ', '). Expected a full version (e.g. 10.0.26300.10075) whose final number is no higher than $WindowsMaxRevision."
+}
+
+function ConvertTo-ComparableVersion {
+  param([string]$Version)
+  # [version] needs at least major.minor; endoflife.date and Android use bare majors such as "27" or "16"
+  if ($Version -match '^\d+$') { $Version = "$Version.0" }
+  return [version]$Version
 }
 
 function Write-Log {
@@ -264,6 +291,8 @@ function Get-LatestOsVersion {
   $res = Invoke-RestMethod -Uri $url -Method Get
   $release = $res.result
   $targetVersion = if ($release.latest.name) { $release.latest.name } else { $release.name }
+  # A new major release is reported as e.g. "27" until its first point release; send it to Intune as "27.0"
+  if ($targetVersion -match '^\d+$') { $targetVersion = "$targetVersion.0" }
   # Use the date of the latest patch/hotfix release to drive cadence; fall back to major release date if missing.
   $dateSource = $release.latest.date
   if (-not $dateSource) { $dateSource = $release.releaseDate }
@@ -328,8 +357,16 @@ function Get-WindowsBuildRanges {
   if ($NumberOfUpdates -le 0) { $NumberOfUpdates = 1 }
   $filter = "`$filter=microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry/qualityUpdateClassification eq '$Classification'&"
   $uri = "https://graph.microsoft.com/beta/admin/windows/updates/catalog/entries?`$select=microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry/productRevisions&`$expand=microsoft.graph.windowsUpdates.qualityUpdateCatalogEntry/productRevisions&${filter}`$orderby=releaseDateTime%20desc&`$top=$NumberOfUpdates"
-  $response = Invoke-WithRetry -RetryCount $RetryCount -DelaySeconds $RetryDelaySeconds -Script {
-    Invoke-RestMethod -Method Get -Uri $uri -Headers $headers
+  try {
+    $response = Invoke-WithRetry -RetryCount $RetryCount -DelaySeconds $RetryDelaySeconds -Script {
+      Invoke-RestMethod -Method Get -Uri $uri -Headers $headers
+    }
+  } catch {
+    # The Windows Update catalog returns 403 with an empty "UnknownError" when the WindowsUpdates permission is missing
+    if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 403) {
+      throw "Windows Update catalog request was denied (HTTP 403). Grant the WindowsUpdates.Read.All application permission (with admin consent) to the app registration or managed identity."
+    }
+    throw
   }
 
   $entries = @()
@@ -363,7 +400,7 @@ function Get-WindowsBuildRanges {
     if (-not $lowestId -or -not $highestId) { continue }
 
     # Determine highest version based on AllowNewerBuilds setting
-    $highestVer = if ($AllowNewerBuilds) { "10.0.$build.9999" } else { $highestId.ToString() }
+    $highestVer = if ($AllowNewerBuilds) { "10.0.$build.$WindowsMaxRevision" } else { $highestId.ToString() }
 
     $range = @{
       "@odata.type"  = "microsoft.graph.operatingSystemVersionRange"
@@ -397,10 +434,11 @@ function Get-WindowsTargetVersionFromRanges {
     [string]$Mode # HighestHighest | HighestLowest
   )
   if (-not $Ranges -or $Ranges.Count -eq 0) { return $null }
+  # Sort numerically; string sorting misorders components of differing length (e.g. .9999 vs .10000)
   switch ($Mode) {
-    "LowestLowest"  { return ($Ranges | ForEach-Object { $_.lowestVersion } | Sort-Object | Select-Object -First 1) }
-    "HighestLowest" { return ($Ranges | ForEach-Object { $_.lowestVersion } | Sort-Object -Descending | Select-Object -First 1) }
-    default         { return ($Ranges | ForEach-Object { $_.highestVersion } | Sort-Object -Descending | Select-Object -First 1) }
+    "LowestLowest"  { return ($Ranges | ForEach-Object { $_.lowestVersion } | Sort-Object { [version]$_ } | Select-Object -First 1) }
+    "HighestLowest" { return ($Ranges | ForEach-Object { $_.lowestVersion } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1) }
+    default         { return ($Ranges | ForEach-Object { $_.highestVersion } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1) }
   }
 }
 
@@ -418,8 +456,14 @@ function Update-CompliancePolicy {
     if ($rawType -match "\.([A-Za-z]+)CompliancePolicy$") { $detectedPlatform = $matches[1] }
   }
   if ($detectedPlatform -eq "macOS") { $detectedPlatform = "macOS" }
+  if ($detectedPlatform -eq "Windows") {
+    $validationError = Get-WindowsVersionValidationError -Versions @($TargetVersion)
+    if ($validationError) {
+      return [pscustomobject]@{Platform=$detectedPlatform;Type="Compliance";Setting="MinimumVersion";Name=$name;Current=$current;Target=$TargetVersion;ReleaseDate=$ReleaseDate;Action="Error";Error=$validationError;TargetPatch=$PatchLevel;CurrentPatch=$currentPatch}
+    }
+  }
   # Skip only when both OS version and patch level (if applicable) are already current.
-  $osUpToDate = $current -and ([version]$current -ge [version]$TargetVersion)
+  $osUpToDate = $current -and ((ConvertTo-ComparableVersion $current) -ge (ConvertTo-ComparableVersion $TargetVersion))
   $patchUpToDate = -not $PatchLevel -or ($currentPatch -and ($currentPatch -ge $PatchLevel))
   if (-not $AllowDowngrade -and $osUpToDate -and $patchUpToDate) {
     return [pscustomobject]@{Platform=$detectedPlatform;Type="Compliance";Setting="MinimumVersion";Name=$name;Current=$current;Target=$TargetVersion;ReleaseDate=$ReleaseDate;Action="Skipped";TargetPatch=$PatchLevel;CurrentPatch=$currentPatch}
@@ -464,6 +508,11 @@ function Update-WindowsCompliancePolicy {
   $currentText = Get-RangeText -Ranges $currentRanges
   $targetText = Get-RangeText -Ranges $Ranges
 
+  $validationError = Get-WindowsVersionValidationError -Versions @($Ranges | ForEach-Object { $_.lowestVersion; $_.highestVersion })
+  if ($validationError) {
+    return [pscustomobject]@{Platform="Windows";Type="Compliance";Setting="Range";Name=$name;Current=$currentText;Target=$targetText;ReleaseDate=$ReleaseDate;Action="Error";Error=$validationError}
+  }
+
   if ($DryRun) {
     return [pscustomobject]@{Platform="Windows";Type="Compliance";Setting="Range";Name=$name;Current=$currentText;Target=$targetText;ReleaseDate=$ReleaseDate;Action="WouldUpdate"}
   }
@@ -499,8 +548,14 @@ function Update-AppProtectionPolicy {
   $name = $policy.displayName
   $current = $policy.minimumRequiredOsVersion
   $currentPatch = if ($Platform -eq "Android") { $policy.minimumRequiredPatchVersion } else { $null }
+  if ($Platform -eq "Windows") {
+    $validationError = Get-WindowsVersionValidationError -Versions @($TargetVersion)
+    if ($validationError) {
+      return [pscustomobject]@{Platform=$Platform;Type="AppProtection";Setting="MinimumVersion";Name=$name;Current=$current;Target=$TargetVersion;ReleaseDate=$ReleaseDate;EffectiveDate=$EffectiveDate;Action="Error";Error=$validationError;TargetPatch=$PatchLevel;CurrentPatch=$currentPatch}
+    }
+  }
   # Skip only when both OS version and patch level (if applicable) are already current.
-  $osUpToDate = $current -and ([version]$current -ge [version]$TargetVersion)
+  $osUpToDate = $current -and ((ConvertTo-ComparableVersion $current) -ge (ConvertTo-ComparableVersion $TargetVersion))
   $patchUpToDate = -not $PatchLevel -or ($currentPatch -and ($currentPatch -ge $PatchLevel))
   if (-not $AllowDowngrade -and $osUpToDate -and $patchUpToDate) {
     return [pscustomobject]@{Platform=$Platform;Type="AppProtection";Setting="MinimumVersion";Name=$name;Current=$current;Target=$TargetVersion;ReleaseDate=$ReleaseDate;EffectiveDate=$EffectiveDate;Action="Skipped";TargetPatch=$PatchLevel;CurrentPatch=$currentPatch}
